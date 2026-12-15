@@ -43,19 +43,27 @@ Scan the QR code. It prints the groups and contacts whose name contains each nam
 group   120363000000000000@g.us     Team chat
 person  201000000000@s.whatsapp.net Sara Ali
 person  188300000000000@lid         Sara Ali (same chat, hidden id)
+
+For WHATSAPP_MCP_CHATS:
+Team chat=120363000000000000@g.us,Sara Ali=201000000000@s.whatsapp.net|188300000000000@lid
 ```
 
 - `find` links a temporary device, saves nothing, and unlinks it at the end.
-- A person has two ids: the phone number and a hidden `@lid` id. Add both. WhatsApp can store the chat under either one.
+- A person has two ids: the phone number and a hidden `@lid` id. Keep both. WhatsApp can store the chat under either one.
 - `whatsapp-mcp groups` prints every group you are in.
 
 ### 2. Set the list
 
-Put the ids in the `WHATSAPP_MCP_CHATS` environment variable, separated by commas. Add it to `~/.zshrc` or `~/.bashrc`:
+Copy the last line `find` printed into the `WHATSAPP_MCP_CHATS` environment variable. Add it to `~/.zshrc` or `~/.bashrc`:
 
 ```bash
-export WHATSAPP_MCP_CHATS="120363000000000000@g.us,201000000000@s.whatsapp.net,188300000000000@lid"
+export WHATSAPP_MCP_CHATS="Team chat=120363000000000000@g.us,Sara Ali=201000000000@s.whatsapp.net|188300000000000@lid"
 ```
+
+- Chats are separated by commas.
+- Each chat is `Name=id`. Two ids for one chat are joined with `|`.
+- The name is yours to choose. Claude sees it as the chat name, and as the sender name for that person. So you can ask "summarize Sara Ali" instead of giving an id.
+- A bare id with no name also works. Its chat then shows whatever name WhatsApp has, or none.
 
 The `--read-chat` flag does the same and wins over the variable. If neither is set, every chat is allowed.
 
@@ -76,7 +84,7 @@ Pass the list with `-e`. Claude Code may not start from your shell, so it may no
 ### Add a chat
 
 1. Find its ids with `whatsapp-mcp find "Name"`.
-2. Add them to `WHATSAPP_MCP_CHATS`.
+2. Add its `Name=id|id` entry to `WHATSAPP_MCP_CHATS`.
 3. Register the server again, so Claude Code gets the new list:
 
 ```bash
@@ -91,7 +99,7 @@ New messages in that chat are saved from now on. Its old messages are not, becau
 
 ### Remove a chat
 
-1. Remove its ids from `WHATSAPP_MCP_CHATS`.
+1. Remove its entry from `WHATSAPP_MCP_CHATS`.
 2. Register the server again, the same as above.
 
 Claude can no longer read the chat, and new messages from it are not saved. Messages saved earlier are still on disk. To delete them:

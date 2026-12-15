@@ -657,7 +657,15 @@ func (c *Client) onHistorySync(ctx context.Context, evt *events.HistorySync) {
 				newest = ts
 			}
 
-			sender := info.GetParticipant()
+			// A group message in history names its sender in the message's
+			// own participant field. The key's participant is usually empty.
+			sender := wm.GetParticipant()
+			if sender == "" {
+				sender = info.GetParticipant()
+			}
+			if p, err := types.ParseJID(sender); err == nil && sender != "" {
+				sender = p.ToNonAD().String()
+			}
 			if sender == "" && !info.GetFromMe() {
 				sender = jid
 			}
@@ -850,20 +858,15 @@ func (c *Client) SyncContacts(ctx context.Context) (int, error) {
 		return 0, fmt.Errorf("read contact store: %w", err)
 	}
 
-	// Scoped, only the people who wrote in the kept chats are saved.
-	var senders map[string]bool
+	// Scoped, only the people who wrote in the kept chats are saved, each
+	// under the id their messages carry.
 	if c.keep != nil {
-		if senders, err = c.st.SenderJIDs(ctx); err != nil {
-			return 0, err
-		}
+		return c.nameSenders(ctx)
 	}
 
 	n := 0
 	for jid, info := range all {
 		if !info.Found {
-			continue
-		}
-		if senders != nil && !senders[jid.ToNonAD().String()] {
 			continue
 		}
 		contact := store.Contact{
@@ -888,6 +891,43 @@ func (c *Client) SyncContacts(ctx context.Context) (int, error) {
 		//
 		// LID chats get their name from history sync, which carries the
 		// correct one, and from push names captured on arrival.
+	}
+	return n, nil
+}
+
+// nameSenders saves a name for each sender in the store. A hidden @lid sender
+// is named through its phone number, read from WhatsApp's own LID map, because
+// the address book is keyed by phone number. The name is written under the
+// sender's own id only, so one person's name can never land on another id.
+func (c *Client) nameSenders(ctx context.Context) (int, error) {
+	senders, err := c.st.SenderJIDs(ctx)
+	if err != nil {
+		return 0, err
+	}
+	n := 0
+	for raw := range senders {
+		jid, err := types.ParseJID(raw)
+		if err != nil || jid.Server == types.GroupServer {
+			continue
+		}
+		info, _ := c.wm.Store.Contacts.GetContact(ctx, jid)
+		if !info.Found && jid.Server == types.HiddenUserServer {
+			if pn, err := c.wm.Store.LIDs.GetPNForLID(ctx, jid); err == nil && !pn.IsEmpty() {
+				info, _ = c.wm.Store.Contacts.GetContact(ctx, pn)
+			}
+		}
+		if !info.Found {
+			continue
+		}
+		contact := store.Contact{
+			JID:          raw,
+			PushName:     info.PushName,
+			BusinessName: info.BusinessName,
+			FullName:     firstNonEmpty(info.FullName, info.FirstName),
+		}
+		if c.st.UpsertContact(ctx, contact) == nil {
+			n++
+		}
 	}
 	return n, nil
 }

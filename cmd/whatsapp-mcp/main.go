@@ -48,7 +48,8 @@ Usage:
 Flags:
   --data-dir PATH     Where the session and message database live
                       (default: ~/.whatsapp-mcp)
-  --read-chat JIDS    Comma separated chat ids this server may touch. Every
+  --read-chat LIST    Comma separated chats this server may touch, each a
+                      chat id or "Name=id|id" to label it. Every
                       tool, reads and sends, is limited to them, list_chats
                       shows only them, and contact search is not offered.
                       Only these chats are saved to disk. Defaults to the
@@ -192,10 +193,19 @@ func run() error {
 	}
 	defer st.Close()
 
+	chatIDs, chatNames := safety.ParseChatList(*readChat)
+	// Your labels name the chats and the people in them. A label is stored as
+	// the contact name of each id, which every listing already falls back to.
+	for id, name := range chatNames {
+		if err := st.UpsertContact(ctx, store.Contact{JID: id, FullName: name}); err != nil {
+			return fmt.Errorf("save chat name: %w", err)
+		}
+	}
+
 	guard, err := safety.New(safety.Config{
 		AllowSend: *allowSend,
 		Allowlist: splitList(*sendTo),
-		ReadScope: splitList(*readChat),
+		ReadScope: chatIDs,
 		PerMinute: *rateLimit,
 		AuditPath: filepath.Join(*dataDir, "audit.log"),
 	})
@@ -256,7 +266,7 @@ func run() error {
 		DeviceName:  *deviceName,
 		Responder:   responder,
 		Speaker:     speaker,
-		KeepOnly:    splitList(*readChat),
+		KeepOnly:    chatIDs,
 	})
 	if err != nil {
 		return err
@@ -335,6 +345,7 @@ func lookup(names []string) error {
 		return fmt.Errorf("list groups: %w", err)
 	}
 	found := map[string]bool{}
+	var entries []string
 	for _, g := range groups {
 		for _, want := range names {
 			if strings.Contains(strings.ToLower(g.Name), strings.ToLower(strings.TrimSpace(want))) {
@@ -343,6 +354,7 @@ func lookup(names []string) error {
 		}
 		if len(names) == 0 || matchesAny(g.Name, names) {
 			fmt.Printf("group\t%s\t%s\n", g.JID, g.Name)
+			entries = append(entries, g.Name+"="+g.JID)
 		}
 	}
 	if len(names) == 0 {
@@ -356,9 +368,12 @@ func lookup(names []string) error {
 	}
 	for _, p := range people {
 		fmt.Printf("person\t%s\t%s\n", p.JID, p.Name)
+		entry := p.Name + "=" + p.JID
 		if p.LID != "" {
 			fmt.Printf("person\t%s\t%s (same chat, hidden id)\n", p.LID, p.Name)
+			entry += "|" + p.LID
 		}
+		entries = append(entries, entry)
 		for _, want := range names {
 			if strings.Contains(strings.ToLower(p.Name), strings.ToLower(strings.TrimSpace(want))) {
 				found[want] = true
@@ -369,6 +384,9 @@ func lookup(names []string) error {
 		if !found[want] {
 			fmt.Fprintf(os.Stderr, "Nothing found for %q.\n", want)
 		}
+	}
+	if len(entries) > 0 {
+		fmt.Printf("\nFor WHATSAPP_MCP_CHATS:\n%s\n", strings.Join(entries, ","))
 	}
 	return nil
 }
