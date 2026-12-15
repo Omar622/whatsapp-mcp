@@ -35,6 +35,10 @@ func (d *mediaDownloadable) GetFileSHA256() []byte    { return d.fileSHA }
 func (d *mediaDownloadable) GetFileEncSHA256() []byte { return d.fileEncSHA }
 func (d *mediaDownloadable) GetFileLength() uint64    { return d.fileLength }
 
+// GetMediaType tells whatsmeow which decryption keys to derive. Without it,
+// Download refuses every attachment with "unknown media type".
+func (d *mediaDownloadable) GetMediaType() whatsmeow.MediaType { return d.mediaType }
+
 // DownloadMedia fetches and decrypts an attachment, writes it into the data
 // directory and returns the path.
 //
