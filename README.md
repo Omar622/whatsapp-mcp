@@ -10,6 +10,8 @@
 
 It links as a companion device, the same way WhatsApp Web does, so your phone can be asleep.
 
+It works only with the chats you choose. Other chats are never shown to Claude or saved.
+
 Sending is off until you turn it on, limited to the chats you allow, and every attempt is logged.
 
 One Go binary. No Python, no Docker, no second process.
@@ -18,10 +20,93 @@ Built and maintained by [Navid Moazzez](https://navid.me?utm_source=github&utm_m
 
 <img src="https://cdn.navid.media/repos/whatsapp-mcp.gif?v=1" alt="Claude Code using the WhatsApp MCP server" width="520">
 
+## Only the chats you choose
+
+This server works with a short list of chats that you pick. Nothing else.
+
+- Claude can read, search and send only in these chats.
+- `list_chats` shows only these chats. Contact search is off.
+- Only these chats are saved to disk. Messages from other chats are dropped when they arrive.
+- Your address book is not copied. Only the names of people who write in your chats are saved.
+
+WhatsApp still sends everything to a linked device. This server drops the rest before it is saved or shown to Claude.
+
+### 1. Find the chat ids
+
+```bash
+whatsapp-mcp find "Team chat" "Sara Ali"
+```
+
+Scan the QR code. It prints the groups and contacts whose name contains each name:
+
+```
+group   120363000000000000@g.us     Team chat
+person  201000000000@s.whatsapp.net Sara Ali
+person  188300000000000@lid         Sara Ali (same chat, hidden id)
+```
+
+- `find` links a temporary device, saves nothing, and unlinks it at the end.
+- A person has two ids: the phone number and a hidden `@lid` id. Add both. WhatsApp can store the chat under either one.
+- `whatsapp-mcp groups` prints every group you are in.
+
+### 2. Set the list
+
+Put the ids in the `WHATSAPP_MCP_CHATS` environment variable, separated by commas. Add it to `~/.zshrc` or `~/.bashrc`:
+
+```bash
+export WHATSAPP_MCP_CHATS="120363000000000000@g.us,201000000000@s.whatsapp.net,188300000000000@lid"
+```
+
+The `--read-chat` flag does the same and wins over the variable. If neither is set, every chat is allowed.
+
+### 3. Link and add it to Claude Code
+
+Set the list **before** the first link. WhatsApp sends the old history only once, right after you link.
+
+```bash
+whatsapp-mcp login
+```
+
+```bash
+claude mcp add -e WHATSAPP_MCP_CHATS="$WHATSAPP_MCP_CHATS" --transport stdio whatsapp -- whatsapp-mcp
+```
+
+Pass the list with `-e`. Claude Code may not start from your shell, so it may not see the variable otherwise.
+
+### Add a chat
+
+1. Find its ids with `whatsapp-mcp find "Name"`.
+2. Add them to `WHATSAPP_MCP_CHATS`.
+3. Register the server again, so Claude Code gets the new list:
+
+```bash
+claude mcp remove whatsapp
+```
+
+```bash
+claude mcp add -e WHATSAPP_MCP_CHATS="$WHATSAPP_MCP_CHATS" --transport stdio whatsapp -- whatsapp-mcp
+```
+
+New messages in that chat are saved from now on. Its old messages are not, because the history was sent only once. To get them, log the device out on your phone (Settings, Linked Devices, tap it, **Log out**) and run `whatsapp-mcp login` again.
+
+### Remove a chat
+
+1. Remove its ids from `WHATSAPP_MCP_CHATS`.
+2. Register the server again, the same as above.
+
+Claude can no longer read the chat, and new messages from it are not saved. Messages saved earlier are still on disk. To delete them:
+
+```bash
+sqlite3 ~/.whatsapp-mcp/messages.db "delete from messages where chat_jid in ('ID1','ID2'); delete from chats where jid in ('ID1','ID2');"
+```
+
+Use every id the chat has, the phone one and the `@lid` one.
+
 ## Contents
 
 | | Section | |
 |---|---|---|
+| | [Only the chats you choose](#only-the-chats-you-choose) | Pick chats, add and remove them |
 | 1 | [What you can ask it](#1-what-you-can-ask-it) | Real prompts, not features |
 | 2 | [Install](#2-install) | Every client, copy and paste |
 | 3 | [First run](#3-first-run) | Linking your phone |
@@ -420,9 +505,9 @@ Six tools. Each declares whether it reads or writes, so your client can show you
 | Tool | Reads or writes | What it does |
 |---|---|---|
 | `search_messages` | read | Full text search across all history, ranked by relevance |
-| `list_messages` | read | Read a conversation in order, filtered by chat and date |
-| `list_chats` | read | List conversations, most recent first |
-| `search_contacts` | read | Find people by name or number |
+| `list_messages` | read | Read a conversation in order, filtered by chat, date and mentions of you |
+| `list_chats` | read | List conversations, most recent first. Only your chosen chats when a list is set |
+| `search_contacts` | read | Find people by name or number. Off when a chat list is set |
 | `session_status` | read | Connection health and how much history has synced |
 | `send_message` | **write** | Send a message. Disabled by default |
 | `download_media` | read | Fetch and decrypt an attachment, return its path |
@@ -450,6 +535,9 @@ Accents fold, so searching `jose` finds `José`.
 | `until` | no | RFC3339 timestamp |
 | `limit` | no | Default 50, maximum 500 |
 | `offset` | no | Skip this many, for paging |
+| `mentions_me` | no | `true` returns only messages that @mention you |
+
+With one chosen chat, `chat_jid` can be left out on every tool. With several, each call names one.
 
 ### list_chats
 

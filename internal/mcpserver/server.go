@@ -66,8 +66,12 @@ func New(d Deps) *mcp.Server {
 
 	registerSearchMessages(s, d)
 	registerListMessages(s, d)
+	// Scoped, list_chats shows only the allowed chats, and contact search,
+	// which would reach people outside them, is not offered.
 	registerListChats(s, d)
-	registerSearchContacts(s, d)
+	if d.Guard == nil || !d.Guard.Scoped() {
+		registerSearchContacts(s, d)
+	}
 	registerSessionStatus(s, d)
 	registerSendMessage(s, d)
 	registerDownloadMedia(s, d)
@@ -106,7 +110,11 @@ func registerSearchMessages(s *mcp.Server, d Deps) {
 		Description: "Full text search across the whole WhatsApp history, ranked by relevance. Searches message text and voice note transcripts. Returns a highlighted snippet per hit so you can see why it matched without fetching the whole conversation.",
 		Annotations: readOnly,
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in searchMessagesIn) (*mcp.CallToolResult, messagesOut, error) {
-		msgs, err := d.Store.Search(ctx, in.Query, in.ChatJID, in.Limit)
+		chat, err := d.Guard.ReadChat(in.ChatJID)
+		if err != nil {
+			return nil, messagesOut{}, err
+		}
+		msgs, err := d.Store.Search(ctx, in.Query, chat, in.Limit)
 		if err != nil {
 			return nil, messagesOut{}, fmt.Errorf("search failed: %w", err)
 		}
@@ -115,11 +123,12 @@ func registerSearchMessages(s *mcp.Server, d Deps) {
 }
 
 type listMessagesIn struct {
-	ChatJID string `json:"chat_jid,omitempty" jsonschema:"Optional. Only messages in this chat"`
-	Since   string `json:"since,omitempty" jsonschema:"Optional RFC3339 timestamp, for example 2026-08-01T00:00:00Z"`
-	Until   string `json:"until,omitempty" jsonschema:"Optional RFC3339 timestamp"`
-	Limit   int    `json:"limit,omitempty" jsonschema:"Maximum results, default 50, maximum 500"`
-	Offset  int    `json:"offset,omitempty" jsonschema:"How many results to skip, for paging"`
+	ChatJID    string `json:"chat_jid,omitempty" jsonschema:"Optional. Only messages in this chat"`
+	Since      string `json:"since,omitempty" jsonschema:"Optional RFC3339 timestamp, for example 2026-08-01T00:00:00Z"`
+	Until      string `json:"until,omitempty" jsonschema:"Optional RFC3339 timestamp"`
+	Limit      int    `json:"limit,omitempty" jsonschema:"Maximum results, default 50, maximum 500"`
+	Offset     int    `json:"offset,omitempty" jsonschema:"How many results to skip, for paging"`
+	MentionsMe bool   `json:"mentions_me,omitempty" jsonschema:"Optional. Only messages that @mention you"`
 }
 
 func registerListMessages(s *mcp.Server, d Deps) {
@@ -129,7 +138,18 @@ func registerListMessages(s *mcp.Server, d Deps) {
 		Description: "List messages newest first, optionally filtered by chat and time range. Use this to read a conversation in order. Use search_messages when you are looking for something by content.",
 		Annotations: readOnly,
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in listMessagesIn) (*mcp.CallToolResult, messagesOut, error) {
-		f := store.MessageFilter{ChatJID: in.ChatJID, Limit: in.Limit, Offset: in.Offset}
+		chat, err := d.Guard.ReadChat(in.ChatJID)
+		if err != nil {
+			return nil, messagesOut{}, err
+		}
+		f := store.MessageFilter{ChatJID: chat, Limit: in.Limit, Offset: in.Offset}
+		if in.MentionsMe {
+			st := d.Client.Status()
+			f.MentionOf = []string{jidUser(st.JID), jidUser(st.LID)}
+			if f.MentionOf[0] == "" && f.MentionOf[1] == "" {
+				return nil, messagesOut{}, fmt.Errorf("not linked to WhatsApp yet, so your own id is unknown")
+			}
+		}
 
 		if in.Since != "" {
 			t, err := time.Parse(time.RFC3339, in.Since)
@@ -176,6 +196,15 @@ func registerListChats(s *mcp.Server, d Deps) {
 		if err != nil {
 			return nil, chatsOut{}, fmt.Errorf("list chats failed: %w", err)
 		}
+		if d.Guard != nil && d.Guard.Scoped() {
+			kept := chats[:0]
+			for _, c := range chats {
+				if _, err := d.Guard.ReadChat(c.JID); err == nil {
+					kept = append(kept, c)
+				}
+			}
+			chats = kept
+		}
 		return nil, chatsOut{Chats: chats, Count: len(chats)}, nil
 	})
 }
@@ -207,11 +236,12 @@ func registerSearchContacts(s *mcp.Server, d Deps) {
 
 type statusOut struct {
 	wa.Status
-	Chats     int64  `json:"chats_stored"`
-	Messages  int64  `json:"messages_stored"`
-	ReadOnly  bool   `json:"read_only"`
-	Version   string `json:"version"`
-	Explained string `json:"explained"`
+	Chats     int64    `json:"chats_stored"`
+	Messages  int64    `json:"messages_stored"`
+	ReadOnly  bool     `json:"read_only"`
+	ReadScope []string `json:"read_scope,omitempty"`
+	Version   string   `json:"version"`
+	Explained string   `json:"explained"`
 }
 
 func registerSessionStatus(s *mcp.Server, d Deps) {
@@ -229,7 +259,7 @@ func registerSessionStatus(s *mcp.Server, d Deps) {
 		st := d.Client.Status()
 		out := statusOut{
 			Status: st, Chats: chats, Messages: msgs,
-			ReadOnly: d.Guard.ReadOnly(), Version: Version,
+			ReadOnly: d.Guard.ReadOnly(), ReadScope: d.Guard.ReadScope(), Version: Version,
 		}
 		switch {
 		case !st.Paired:
@@ -329,7 +359,11 @@ func registerDownloadMedia(s *mcp.Server, d Deps) {
 		if in.ChatJID == "" || in.MessageID == "" {
 			return nil, downloadMediaOut{}, fmt.Errorf("chat_jid and message_id are both required")
 		}
-		path, err := d.Client.DownloadMedia(ctx, in.ChatJID, in.MessageID)
+		chat, err := d.Guard.ReadChat(in.ChatJID)
+		if err != nil {
+			return nil, downloadMediaOut{}, err
+		}
+		path, err := d.Client.DownloadMedia(ctx, chat, in.MessageID)
 		if err != nil {
 			return nil, downloadMediaOut{}, err
 		}
@@ -558,6 +592,14 @@ func registerSendAudio(s *mcp.Server, d Deps) {
 			AsVoice: asVoice, MessageID: id, Note: note,
 		}, nil
 	})
+}
+
+// jidUser returns the digits before the @ and any :device suffix, which is how
+// a mention appears in message text.
+func jidUser(jid string) string {
+	user, _, _ := strings.Cut(jid, "@")
+	user, _, _ = strings.Cut(user, ":")
+	return user
 }
 
 // isOggOpus reports whether the bytes really are Opus in an Ogg container.

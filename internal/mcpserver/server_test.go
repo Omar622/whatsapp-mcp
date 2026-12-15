@@ -56,6 +56,11 @@ func (f *fakeWA) SendVoiceNote(_ context.Context, chatJID, path string) (string,
 // in-memory transport, so these tests exercise the actual protocol.
 func session(t *testing.T, allowSend bool, allowlist ...string) (*mcp.ClientSession, *fakeWA, *store.Store) {
 	t.Helper()
+	return sessionWith(t, safety.Config{AllowSend: allowSend, Allowlist: allowlist})
+}
+
+func sessionWith(t *testing.T, cfg safety.Config) (*mcp.ClientSession, *fakeWA, *store.Store) {
+	t.Helper()
 	ctx := context.Background()
 
 	st, err := store.Open(filepath.Join(t.TempDir(), "m.db"))
@@ -64,11 +69,8 @@ func session(t *testing.T, allowSend bool, allowlist ...string) (*mcp.ClientSess
 	}
 	t.Cleanup(func() { st.Close() })
 
-	guard, err := safety.New(safety.Config{
-		AllowSend: allowSend,
-		Allowlist: allowlist,
-		AuditPath: filepath.Join(t.TempDir(), "audit.log"),
-	})
+	cfg.AuditPath = filepath.Join(t.TempDir(), "audit.log")
+	guard, err := safety.New(cfg)
 	if err != nil {
 		t.Fatalf("guard: %v", err)
 	}
@@ -329,5 +331,101 @@ func TestSendAudioRejectsBadBase64(t *testing.T) {
 	})
 	if !res.IsError {
 		t.Fatal("invalid base64 should be an error, not a silent failure")
+	}
+}
+
+func seedMessages(t *testing.T, st *store.Store, msgs ...store.Message) {
+	t.Helper()
+	for _, m := range msgs {
+		m.Timestamp, m.MsgType = time.Now(), "text"
+		if err := st.UpsertMessage(context.Background(), store.StoredMessage{Message: m}); err != nil {
+			t.Fatalf("seed: %v", err)
+		}
+	}
+}
+
+func messagesOf(t *testing.T, res *mcp.CallToolResult) messagesOut {
+	t.Helper()
+	if res.IsError {
+		t.Fatalf("unexpected error result: %v", res.Content)
+	}
+	raw, _ := json.Marshal(res.StructuredContent)
+	var out messagesOut
+	if err := json.Unmarshal(raw, &out); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	return out
+}
+
+// With --read-chat, nothing outside that chat can be listed, searched,
+// downloaded or sent to, even if a message asks the agent to.
+func TestReadScopeLimitsEveryTool(t *testing.T) {
+	const mine, other = "a@g.us", "b@g.us"
+	cs, fake, st := sessionWith(t, safety.Config{AllowSend: true, ReadScope: []string{mine}})
+	seedMessages(t, st,
+		store.Message{ID: "1", ChatJID: mine, Content: "invoice in our group"},
+		store.Message{ID: "2", ChatJID: other, Content: "invoice somewhere else"},
+	)
+
+	tools, err := cs.ListTools(context.Background(), nil)
+	if err != nil {
+		t.Fatalf("list tools: %v", err)
+	}
+	for _, tool := range tools.Tools {
+		if tool.Name == "search_contacts" {
+			t.Error("search_contacts should not be offered when scoped")
+		}
+	}
+	for _, jid := range []string{mine, other} {
+		if err := st.UpsertChat(context.Background(), store.Chat{JID: jid, Name: jid}); err != nil {
+			t.Fatalf("seed chat: %v", err)
+		}
+	}
+	raw, _ := json.Marshal(call(t, cs, "list_chats", map[string]any{}).StructuredContent)
+	var chats chatsOut
+	if err := json.Unmarshal(raw, &chats); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if chats.Count != 1 || chats.Chats[0].JID != mine {
+		t.Errorf("list_chats: want only %s, got %+v", mine, chats.Chats)
+	}
+
+	reads := map[string]map[string]any{
+		"list_messages":   {},
+		"search_messages": {"query": "invoice"},
+	}
+	for name, args := range reads {
+		out := messagesOf(t, call(t, cs, name, args))
+		if out.Count != 1 || out.Messages[0].ChatJID != mine {
+			t.Errorf("%s without chat_jid: want only %s, got %+v", name, mine, out.Messages)
+		}
+	}
+
+	refused := map[string]map[string]any{
+		"list_messages":   {"chat_jid": other},
+		"search_messages": {"chat_jid": other, "query": "invoice"},
+		"download_media":  {"chat_jid": other, "message_id": "2"},
+		"send_message":    {"chat_jid": other, "text": "hi", "confirm": true},
+	}
+	for name, args := range refused {
+		if res := call(t, cs, name, args); !res.IsError {
+			t.Errorf("%s on %s should be refused", name, other)
+		}
+	}
+	if len(fake.sent) != 0 {
+		t.Fatalf("nothing should have been sent, got %v", fake.sent)
+	}
+}
+
+func TestListMessagesMentionsMe(t *testing.T) {
+	cs, _, st := session(t, false)
+	seedMessages(t, st,
+		store.Message{ID: "1", ChatJID: "a@g.us", Content: "@1 can you check this"},
+		store.Message{ID: "2", ChatJID: "a@g.us", Content: "no mention here"},
+	)
+
+	out := messagesOf(t, call(t, cs, "list_messages", map[string]any{"mentions_me": true}))
+	if out.Count != 1 || out.Messages[0].ID != "1" {
+		t.Fatalf("want only the message that mentions 1@s.whatsapp.net, got %+v", out.Messages)
 	}
 }

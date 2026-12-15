@@ -67,6 +67,10 @@ type Client struct {
 	// speaker, when set, lets an automatic reply come back as a voice note.
 	speaker voice.Speaker
 
+	// keep, when set, is the only set of chats written to the store. WhatsApp
+	// still delivers everything; the rest is dropped before it reaches disk.
+	keep map[string]bool
+
 	mu        sync.RWMutex
 	connected bool
 	syncing   bool
@@ -94,6 +98,10 @@ type Options struct {
 	// "WhatsApp MCP". WhatsApp shows "Other device" when a client sends
 	// nothing, which is what happens by default.
 	DeviceName string
+	// KeepOnly, when set, limits what is saved to these chats. Other chats and
+	// the address book are never written. Set it before the first link,
+	// because WhatsApp sends the history backlog only once per linked device.
+	KeepOnly []string
 }
 
 // New opens the session database and builds a client. It does not connect.
@@ -149,7 +157,10 @@ func New(ctx context.Context, opts Options) (*Client, error) {
 	// The session database holds the linked device's Signal keys. It is
 	// credentials, so it lives 0700 alongside the message store.
 	sessionPath := filepath.Join(opts.DataDir, "session.db")
-	container, err := sqlstore.New(ctx, "sqlite", "file:"+sessionPath+"?_pragma=foreign_keys(1)", logger)
+	// whatsmeow writes from several goroutines. Without a busy timeout a
+	// second write fails at once with SQLITE_BUSY and the message it was for
+	// can be lost.
+	container, err := sqlstore.New(ctx, "sqlite", "file:"+sessionPath+"?_pragma=foreign_keys(1)&_pragma=busy_timeout(10000)&_pragma=journal_mode(WAL)", logger)
 	if err != nil {
 		return nil, fmt.Errorf("open session store: %w", err)
 	}
@@ -168,6 +179,14 @@ func New(ctx context.Context, opts Options) (*Client, error) {
 		qrCodes:   opts.QRCodes,
 		responder: opts.Responder,
 		speaker:   opts.Speaker,
+	}
+	for _, jid := range opts.KeepOnly {
+		if jid = strings.TrimSpace(jid); jid != "" {
+			if c.keep == nil {
+				c.keep = map[string]bool{}
+			}
+			c.keep[jid] = true
+		}
 	}
 	c.wm.AddEventHandler(c.handleEvent)
 	return c, nil
@@ -243,6 +262,9 @@ type Status struct {
 	Syncing   bool   `json:"syncing"`
 	JID       string `json:"jid,omitempty"`
 	PushName  string `json:"push_name,omitempty"`
+	// LID is the account's hidden id. Groups that address members by LID
+	// write mentions as @<lid digits>, not @<phone digits>.
+	LID string `json:"lid,omitempty"`
 	// Transcription names the active provider, or is empty when off.
 	Transcription string `json:"transcription,omitempty"`
 	// AutoReply names the command answering one chat, or is empty when off.
@@ -265,6 +287,9 @@ func (c *Client) Status() Status {
 		s.Paired = true
 		s.JID = id.String()
 		s.PushName = c.wm.Store.PushName
+		if !c.wm.Store.LID.IsEmpty() {
+			s.LID = c.wm.Store.LID.String()
+		}
 	}
 	return s
 }
@@ -298,11 +323,17 @@ func (c *Client) handleEvent(evt any) {
 	case *events.HistorySync:
 		c.onHistorySync(ctx, v)
 	case *events.PushName:
+		if c.keep != nil {
+			return
+		}
 		_ = c.st.UpsertContact(ctx, store.Contact{
 			JID:      v.JID.ToNonAD().String(),
 			PushName: v.NewPushName,
 		})
 	case *events.Contact:
+		if c.keep != nil {
+			return
+		}
 		_ = c.st.UpsertContact(ctx, store.Contact{
 			JID:      v.JID.ToNonAD().String(),
 			FullName: v.Action.GetFullName(),
@@ -325,7 +356,7 @@ func (c *Client) setSyncing(v bool) {
 // onMessage persists a live incoming or outgoing message.
 func (c *Client) onMessage(ctx context.Context, evt *events.Message) {
 	chatJID := evt.Info.Chat.ToNonAD().String()
-	if isNotAConversation(chatJID) {
+	if isNotAConversation(chatJID) || !c.keeps(chatJID) {
 		return
 	}
 
@@ -596,15 +627,23 @@ func (c *Client) onHistorySync(ctx context.Context, evt *events.HistorySync) {
 	c.setSyncing(true)
 	defer c.setSyncing(false)
 
-	for _, conv := range evt.Data.GetConversations() {
+	convs := evt.Data.GetConversations()
+	keptChats, keptMsgs := 0, 0
+	defer func() {
+		fmt.Fprintf(c.out, "History batch (%s, %d%% done): %d chats received, %d kept with %d messages.\n",
+			evt.Data.GetSyncType(), evt.Data.GetProgress(), len(convs), keptChats, keptMsgs)
+	}()
+
+	for _, conv := range convs {
 		chatJID, err := types.ParseJID(conv.GetID())
 		if err != nil {
 			continue
 		}
 		jid := chatJID.ToNonAD().String()
-		if isNotAConversation(jid) {
+		if isNotAConversation(jid) || !c.keeps(jid) {
 			continue
 		}
+		keptChats++
 
 		var newest time.Time
 		for _, hm := range conv.GetMessages() {
@@ -633,7 +672,9 @@ func (c *Client) onHistorySync(ctx context.Context, evt *events.HistorySync) {
 				MsgType:   messageType(wm.GetMessage()),
 			}}
 			fillMedia(&sm, wm.GetMessage())
-			_ = c.st.UpsertMessage(ctx, sm)
+			if c.st.UpsertMessage(ctx, sm) == nil {
+				keptMsgs++
+			}
 		}
 
 		_ = c.st.UpsertChat(ctx, store.Chat{
@@ -643,7 +684,88 @@ func (c *Client) onHistorySync(ctx context.Context, evt *events.HistorySync) {
 			LastSeen: newest,
 		})
 	}
+
+	// Name the senders of the backlog just saved. Scoped, the address book is
+	// otherwise never read, so old messages would show bare numbers.
+	if c.keep != nil {
+		_, _ = c.SyncContacts(ctx)
+	}
 }
+
+func (c *Client) keeps(jid string) bool { return c.keep == nil || c.keep[jid] }
+
+// Group is a group the account belongs to.
+type Group struct {
+	JID  string
+	Name string
+}
+
+// Groups lists the groups the account is in, read live from WhatsApp.
+func (c *Client) Groups(ctx context.Context) ([]Group, error) {
+	infos, err := c.wm.GetJoinedGroups(ctx)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]Group, 0, len(infos))
+	for _, g := range infos {
+		out = append(out, Group{JID: g.JID.String(), Name: g.Name})
+	}
+	return out, nil
+}
+
+// Person is a contact found by name, with both ids a 1:1 chat may be stored
+// under: the phone number JID and, when known, the hidden LID.
+type Person struct {
+	JID  string
+	LID  string
+	Name string
+}
+
+// FindPeople searches the address book for contacts whose name contains one of
+// names. A fresh link receives the address book a few seconds after it
+// connects, so it keeps looking until every name matched or wait runs out.
+func (c *Client) FindPeople(ctx context.Context, names []string, wait time.Duration) ([]Person, error) {
+	deadline := time.Now().Add(wait)
+	for {
+		all, err := c.wm.Store.Contacts.GetAllContacts(ctx)
+		if err != nil {
+			return nil, err
+		}
+		var out []Person
+		matched := map[string]bool{}
+		for jid, info := range all {
+			name := firstNonEmpty(info.FullName, info.FirstName, info.PushName, info.BusinessName)
+			for _, want := range names {
+				if !containsFold(info.FullName, want) && !containsFold(info.FirstName, want) &&
+					!containsFold(info.PushName, want) && !containsFold(info.BusinessName, want) {
+					continue
+				}
+				matched[want] = true
+				p := Person{JID: jid.ToNonAD().String(), Name: name}
+				if lid, err := c.wm.Store.LIDs.GetLIDForPN(ctx, jid.ToNonAD()); err == nil && !lid.IsEmpty() {
+					p.LID = lid.String()
+				}
+				out = append(out, p)
+				break
+			}
+		}
+		if len(matched) == len(names) || time.Now().After(deadline) {
+			return out, nil
+		}
+		select {
+		case <-ctx.Done():
+			return out, ctx.Err()
+		case <-time.After(3 * time.Second):
+		}
+	}
+}
+
+func containsFold(s, sub string) bool {
+	return s != "" && strings.Contains(strings.ToLower(s), strings.ToLower(strings.TrimSpace(sub)))
+}
+
+// Logout unlinks this device, removing it from Linked Devices on the phone.
+func (c *Client) Logout(ctx context.Context) error { return c.wm.Logout(ctx) }
 
 // SendText sends a plain text message and returns the new message ID.
 func (c *Client) SendText(ctx context.Context, chatJID, text string) (string, error) {
@@ -728,9 +850,20 @@ func (c *Client) SyncContacts(ctx context.Context) (int, error) {
 		return 0, fmt.Errorf("read contact store: %w", err)
 	}
 
+	// Scoped, only the people who wrote in the kept chats are saved.
+	var senders map[string]bool
+	if c.keep != nil {
+		if senders, err = c.st.SenderJIDs(ctx); err != nil {
+			return 0, err
+		}
+	}
+
 	n := 0
 	for jid, info := range all {
 		if !info.Found {
+			continue
+		}
+		if senders != nil && !senders[jid.ToNonAD().String()] {
 			continue
 		}
 		contact := store.Contact{

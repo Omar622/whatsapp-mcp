@@ -38,11 +38,22 @@ const usage = `whatsapp-mcp - a WhatsApp MCP server for AI agents
 Usage:
   whatsapp-mcp [flags]          Link if needed, then serve MCP over stdio
   whatsapp-mcp login            Link this device and exit
+  whatsapp-mcp find NAME...     Print the chat ids of the groups and contacts
+                                whose name contains each NAME, for
+                                --read-chat. Links a throwaway device, saves
+                                nothing, and unlinks it at the end
+  whatsapp-mcp groups           Print every group and its chat id, the same way
   whatsapp-mcp version          Print the version
 
 Flags:
   --data-dir PATH     Where the session and message database live
                       (default: ~/.whatsapp-mcp)
+  --read-chat JIDS    Comma separated chat ids this server may touch. Every
+                      tool, reads and sends, is limited to them, list_chats
+                      shows only them, and contact search is not offered.
+                      Only these chats are saved to disk. Defaults to the
+                      WHATSAPP_MCP_CHATS environment variable. Every chat if
+                      neither is set
   --allow-send        Permit sending messages. Off by default, so a default
                       install can only read
   --send-to JIDS      Comma separated chat ids that may receive messages.
@@ -121,6 +132,7 @@ func run() error {
 	fs.Usage = func() { fmt.Fprint(os.Stderr, usage) }
 
 	dataDir := fs.String("data-dir", defaultDir, "where session and history live")
+	readChat := fs.String("read-chat", os.Getenv("WHATSAPP_MCP_CHATS"), "comma separated chat ids every tool is limited to")
 	allowSend := fs.Bool("allow-send", false, "permit sending messages")
 	sendTo := fs.String("send-to", "", "comma separated chat ids allowed to receive")
 	rateLimit := fs.Int("rate-limit", 10, "maximum sends per minute")
@@ -152,6 +164,13 @@ func run() error {
 	case "version":
 		fmt.Println(version)
 		return nil
+	case "groups":
+		return lookup(nil)
+	case "find":
+		if len(fs.Args()) == 0 {
+			return fmt.Errorf("give at least one name, for example: whatsapp-mcp find \"Team chat\" \"Sara\"")
+		}
+		return lookup(fs.Args())
 	case "", "login", "serve":
 		// handled below
 	default:
@@ -176,6 +195,7 @@ func run() error {
 	guard, err := safety.New(safety.Config{
 		AllowSend: *allowSend,
 		Allowlist: splitList(*sendTo),
+		ReadScope: splitList(*readChat),
 		PerMinute: *rateLimit,
 		AuditPath: filepath.Join(*dataDir, "audit.log"),
 	})
@@ -236,6 +256,7 @@ func run() error {
 		DeviceName:  *deviceName,
 		Responder:   responder,
 		Speaker:     speaker,
+		KeepOnly:    splitList(*readChat),
 	})
 	if err != nil {
 		return err
@@ -251,6 +272,9 @@ func run() error {
 		return nil
 	}
 
+	if guard.Scoped() {
+		fmt.Fprintf(os.Stderr, "Limited to: %s\n", strings.Join(guard.ReadScope(), ", "))
+	}
 	if guard.ReadOnly() {
 		fmt.Fprintln(os.Stderr, "Running read-only. Pass --allow-send to permit sending.")
 	} else {
@@ -266,6 +290,96 @@ func run() error {
 
 	fmt.Fprintln(os.Stderr, "MCP server ready on stdio.")
 	return srv.Run(ctx, &mcp.StdioTransport{})
+}
+
+// lookup links a throwaway device in a temporary directory, prints the groups
+// and contacts whose name contains one of names (every group when names is
+// empty), and unlinks. The real data directory is
+// never touched, so the history WhatsApp pushes to this link is thrown away
+// and the real link still gets its own backlog later.
+func lookup(names []string) error {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	dir, err := os.MkdirTemp("", "whatsapp-mcp-groups-")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(dir)
+
+	st, err := store.Open(filepath.Join(dir, "messages.db"))
+	if err != nil {
+		return err
+	}
+	defer st.Close()
+
+	client, err := wa.New(ctx, wa.Options{DataDir: dir, Store: st, Out: os.Stderr, DeviceName: "WhatsApp MCP lookup"})
+	if err != nil {
+		return err
+	}
+	defer client.Disconnect()
+	if err := client.Connect(ctx); err != nil {
+		return err
+	}
+	if !client.Status().Paired {
+		return fmt.Errorf("WhatsApp did not link. Run it again, or with --debug to see why")
+	}
+	defer func() {
+		if err := client.Logout(context.Background()); err != nil {
+			fmt.Fprintf(os.Stderr, "Could not unlink, remove \"WhatsApp MCP lookup\" under Linked Devices by hand: %v\n", err)
+		}
+	}()
+
+	groups, err := client.Groups(ctx)
+	if err != nil {
+		return fmt.Errorf("list groups: %w", err)
+	}
+	found := map[string]bool{}
+	for _, g := range groups {
+		for _, want := range names {
+			if strings.Contains(strings.ToLower(g.Name), strings.ToLower(strings.TrimSpace(want))) {
+				found[want] = true
+			}
+		}
+		if len(names) == 0 || matchesAny(g.Name, names) {
+			fmt.Printf("group\t%s\t%s\n", g.JID, g.Name)
+		}
+	}
+	if len(names) == 0 {
+		return nil
+	}
+
+	fmt.Fprintln(os.Stderr, "Searching contacts. A fresh link gets the address book after a few seconds.")
+	people, err := client.FindPeople(ctx, names, 45*time.Second)
+	if err != nil {
+		return fmt.Errorf("search contacts: %w", err)
+	}
+	for _, p := range people {
+		fmt.Printf("person\t%s\t%s\n", p.JID, p.Name)
+		if p.LID != "" {
+			fmt.Printf("person\t%s\t%s (same chat, hidden id)\n", p.LID, p.Name)
+		}
+		for _, want := range names {
+			if strings.Contains(strings.ToLower(p.Name), strings.ToLower(strings.TrimSpace(want))) {
+				found[want] = true
+			}
+		}
+	}
+	for _, want := range names {
+		if !found[want] {
+			fmt.Fprintf(os.Stderr, "Nothing found for %q.\n", want)
+		}
+	}
+	return nil
+}
+
+func matchesAny(name string, wants []string) bool {
+	for _, w := range wants {
+		if strings.Contains(strings.ToLower(name), strings.ToLower(strings.TrimSpace(w))) {
+			return true
+		}
+	}
+	return false
 }
 
 // serveHTTP runs the streamable HTTP transport and shuts down cleanly on

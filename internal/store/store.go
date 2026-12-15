@@ -182,6 +182,28 @@ type MessageFilter struct {
 	Until   *time.Time
 	Limit   int
 	Offset  int
+	// MentionOf keeps only messages whose text mentions one of these user ids
+	// (the digits before the @ of a JID). WhatsApp writes a mention into the
+	// text as @<digits>.
+	MentionOf []string
+}
+
+// SenderJIDs returns every sender stored in any message.
+func (s *Store) SenderJIDs(ctx context.Context) (map[string]bool, error) {
+	rows, err := s.db.QueryContext(ctx, "SELECT DISTINCT sender_jid FROM messages WHERE sender_jid != ''")
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[string]bool{}
+	for rows.Next() {
+		var jid string
+		if err := rows.Scan(&jid); err != nil {
+			return nil, err
+		}
+		out[jid] = true
+	}
+	return out, rows.Err()
 }
 
 // ListMessages returns messages newest first.
@@ -200,6 +222,17 @@ func (s *Store) ListMessages(ctx context.Context, f MessageFilter) ([]Message, e
 	if f.Until != nil {
 		where = append(where, "m.timestamp <= ?")
 		args = append(args, f.Until.Unix())
+	}
+	var mention []string
+	for _, user := range f.MentionOf {
+		if user == "" {
+			continue
+		}
+		mention = append(mention, "m.content LIKE ?")
+		args = append(args, "%@"+user+"%")
+	}
+	if len(mention) > 0 {
+		where = append(where, "("+strings.Join(mention, " OR ")+")")
 	}
 	where = append(where, "m.deleted = 0")
 

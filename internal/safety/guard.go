@@ -20,6 +20,7 @@ import (
 type Guard struct {
 	allowSend bool
 	allowlist map[string]bool
+	readScope []string
 	perMinute int
 
 	mu     sync.Mutex
@@ -35,6 +36,9 @@ type Config struct {
 	// Allowlist limits sends to these JIDs. Empty means every chat is allowed,
 	// which is only reachable when AllowSend is already on.
 	Allowlist []string
+	// ReadScope limits every tool, reads and sends alike, to these JIDs. Empty
+	// means every chat. Set it to one chat to give the agent that chat only.
+	ReadScope []string
 	// PerMinute caps sends per rolling minute. Zero uses the default of 10.
 	PerMinute int
 	// AuditPath is an append-only log of every attempted write.
@@ -54,6 +58,12 @@ func New(cfg Config) (*Guard, error) {
 	for _, jid := range cfg.Allowlist {
 		if jid = strings.TrimSpace(jid); jid != "" {
 			g.allowlist[jid] = true
+		}
+	}
+
+	for _, jid := range cfg.ReadScope {
+		if jid = strings.TrimSpace(jid); jid != "" {
+			g.readScope = append(g.readScope, jid)
 		}
 	}
 
@@ -80,6 +90,9 @@ func (g *Guard) Close() error {
 func (g *Guard) CanSend(jid string) error {
 	if !g.allowSend {
 		return fmt.Errorf("sending is disabled. This server runs read-only unless it was started with --allow-send")
+	}
+	if g.Scoped() && !g.inScope(jid) {
+		return fmt.Errorf("chat %s is outside --read-chat. This server only works with %s", jid, strings.Join(g.readScope, ", "))
 	}
 	if len(g.allowlist) > 0 && !g.allowlist[jid] {
 		return fmt.Errorf("chat %s is not on the send allowlist. Only chats passed to --send-to can receive messages", jid)
@@ -133,6 +146,40 @@ func (g *Guard) audit(action, jid, preview string, err error) {
 	}
 	fmt.Fprintf(g.auditW, "%s\t%s\t%s\t%s\t%s\n",
 		time.Now().UTC().Format(time.RFC3339), action, jid, outcome, preview)
+}
+
+// Scoped reports whether --read-chat limits the server to some chats.
+func (g *Guard) Scoped() bool { return len(g.readScope) > 0 }
+
+// ReadScope returns the chats the server is limited to, or nil.
+func (g *Guard) ReadScope() []string { return g.readScope }
+
+func (g *Guard) inScope(jid string) bool {
+	for _, s := range g.readScope {
+		if s == jid {
+			return true
+		}
+	}
+	return false
+}
+
+// ReadChat returns the chat a read may touch. Unscoped, it returns jid as
+// given. Scoped to one chat, an empty jid means that chat. A jid outside the
+// scope is refused, so a message cannot talk the agent into reading elsewhere.
+func (g *Guard) ReadChat(jid string) (string, error) {
+	if !g.Scoped() {
+		return jid, nil
+	}
+	if jid == "" {
+		if len(g.readScope) == 1 {
+			return g.readScope[0], nil
+		}
+		return "", fmt.Errorf("chat_jid is required. This server works with %s", strings.Join(g.readScope, ", "))
+	}
+	if !g.inScope(jid) {
+		return "", fmt.Errorf("chat %s is outside --read-chat. This server only works with %s", jid, strings.Join(g.readScope, ", "))
+	}
+	return jid, nil
 }
 
 // ReadOnly reports whether writes are disabled.
