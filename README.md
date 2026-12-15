@@ -2,11 +2,14 @@
 
 # WhatsApp MCP
 
-[![npm](https://img.shields.io/npm/v/@thenavidm/whatsapp-mcp?color=orange&label=npm)](https://www.npmjs.com/package/@thenavidm/whatsapp-mcp)
 [![License](https://img.shields.io/badge/License-MIT-blue)](./LICENSE)
 [![YouTube](https://img.shields.io/badge/YouTube-@thenavidm-red?logo=youtube&logoColor=white)](https://youtube.com/@thenavidm?sub_confirmation=1)
 [![X](https://img.shields.io/badge/X-@thenavidm-black?logo=x)](https://x.com/thenavidm)
 [![LinkedIn](https://img.shields.io/badge/LinkedIn-thenavidm-0A66C2?logo=linkedin&logoColor=white)](https://linkedin.com/in/thenavidm)
+
+> **This is a fork** of [thenavidm/whatsapp-mcp](https://github.com/thenavidm/whatsapp-mcp).
+> It adds one thing: the server works only with the chats you choose.
+> The original npm package does not have this. Build this fork from source, as shown in [Install](#2-install).
 
 It links as a companion device, the same way WhatsApp Web does, so your phone can be asleep.
 
@@ -16,7 +19,7 @@ Sending is off until you turn it on, limited to the chats you allow, and every a
 
 One Go binary. No Python, no Docker, no second process.
 
-Built and maintained by [Navid Moazzez](https://navid.me?utm_source=github&utm_medium=referral&utm_campaign=whatsapp-mcp&utm_content=readme).
+The original is built and maintained by [Navid Moazzez](https://navid.me?utm_source=github&utm_medium=referral&utm_campaign=whatsapp-mcp&utm_content=readme).
 
 <img src="https://cdn.navid.media/repos/whatsapp-mcp.gif?v=1" alt="Claude Code using the WhatsApp MCP server" width="520">
 
@@ -145,24 +148,27 @@ The last one is the point. Full text search runs across your entire history, inc
 
 ## 2. Install
 
-Three steps. Get the binary, link your phone, point your client at it.
+Three steps. Build the binary, link your phone, point your client at it.
 
-### Step 1: get the binary
+Before you link, pick your chats. See [Only the chats you choose](#only-the-chats-you-choose).
 
-```bash
-npx -y @thenavidm/whatsapp-mcp version
-```
+### Step 1: build the binary
 
-That downloads the prebuilt binary for your platform and runs it. Node 20 or newer.
-
-If you would rather have it on your PATH as a normal command:
+You need Go 1.26 or newer.
 
 ```bash
-npm install -g @thenavidm/whatsapp-mcp
+git clone https://github.com/Omar622/whatsapp-mcp.git
+cd whatsapp-mcp
+go install ./cmd/whatsapp-mcp
 ```
 
-That is the whole prerequisite list. No Python, no uv, no ffmpeg, and no C
-compiler on Windows.
+That puts `whatsapp-mcp` in Go's bin directory. No Python, no uv, no ffmpeg,
+and no C compiler on Windows.
+
+Do not use `npx @thenavidm/whatsapp-mcp` or `npm install -g @thenavidm/whatsapp-mcp`.
+They install the original, which can read every chat.
+
+To update later, run `git pull` in the folder, then `go install ./cmd/whatsapp-mcp` again.
 
 Check it worked:
 
@@ -204,14 +210,10 @@ messages as well as read them. It is read-only without that.
 #### Claude Code
 
 ```bash
-claude mcp add --transport stdio whatsapp -- npx -y @thenavidm/whatsapp-mcp
+claude mcp add -e WHATSAPP_MCP_CHATS="$WHATSAPP_MCP_CHATS" --transport stdio whatsapp -- whatsapp-mcp
 ```
 
-Or, if you installed the binary yourself:
-
-```bash
-claude mcp add --transport stdio whatsapp -- whatsapp-mcp
-```
+Without `-e`, Claude Code may not see your chat list, and the server then allows every chat.
 
 With sending enabled. Everything after `--` is passed to the binary untouched:
 
